@@ -43,6 +43,7 @@ def main(argv=None):
         help="Mondrian calibration: separate threshold per label (probs mode only); "
         "coverage then holds per label, at the cost of smaller per-label n",
     )
+    p.add_argument("--weighted", action="store_true", help="opt in to marginal covariate-shift calibration")
     p.add_argument("--out", required=True, help="where to write the gate JSON")
 
     p = sub.add_parser(
@@ -59,6 +60,7 @@ def main(argv=None):
         "per line on stdout, emit/abstain summary on stderr, exit 0 if every "
         "record emits, 2 if any abstains",
     )
+    p.add_argument("--weight", type=float, help="test-point likelihood ratio for single weighted decision")
     p.add_argument("--json", action="store_true", help="single-record mode only; batch output is always JSONL")
 
     p = sub.add_parser("evaluate", help="empirical coverage / emit / selective error on labelled records")
@@ -96,7 +98,7 @@ def main(argv=None):
             return demo_main(as_json=args.json, alpha=args.alpha, seed=args.seed, n=args.n)
         if args.command == "calibrate":
             gate = calibrate(
-                load_records(args.input), alpha=args.alpha, class_conditional=args.class_conditional
+                load_records(args.input), alpha=args.alpha, class_conditional=args.class_conditional, weighted=args.weighted
             )
             gate.save(args.out)
             payload = gate.to_dict()
@@ -127,6 +129,8 @@ def main(argv=None):
             return 0
         gate = Gate.load(args.gate)
         if args.command == "decide":
+            if args.weight is not None and (args.input is not None or not gate.weighted):
+                raise ValueError("--weight requires a weighted gate and single-record input")
             if args.input is not None:
                 records = load_records(args.input)
                 if not records:
@@ -147,6 +151,8 @@ def main(argv=None):
                 )
                 return 0 if emitted == len(decisions) else 2
             record = {"score": args.score} if args.score is not None else {"probs": json.loads(args.probs)}
+            if args.weight is not None:
+                record["weight"] = args.weight
             decision = gate.decide_record(record)
             _print(decision, args.json)
             return 0 if decision["decision"] == "emit" else 2
