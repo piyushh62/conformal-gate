@@ -182,6 +182,22 @@ class Gate:
     per_label_qhat: dict = field(default_factory=dict)  # label -> qhat (may be inf)
     per_label_n: dict = field(default_factory=dict)  # label -> calibration count
 
+    weighted_scores: list | None = None
+    calibration_weights: list | None = None
+
+    @property
+    def weighted(self):
+        return self.weighted_scores is not None
+
+    def threshold(self, test_weight=None):
+        if self.weighted:
+            return weighted_conformal_quantile(
+                self.weighted_scores, self.calibration_weights, self.alpha, test_weight
+            )
+        if test_weight is not None:
+            raise ValueError("test weight requires a weighted gate")
+        return self.qhat
+
     @property
     def tau(self):
         """Minimum probability for a label to enter the prediction set.
@@ -199,10 +215,13 @@ class Gate:
             for label, qhat in sorted(self.per_label_qhat.items())
         }
 
-    def prediction_set(self, probs):
+    def prediction_set(self, probs, test_weight=None):
         ordered = sorted(probs.items(), key=lambda kv: -kv[1])
         if not self.class_conditional:
-            return [label for label, p in ordered if p >= self.tau]
+            qhat = self.threshold(test_weight)
+            return [label for label, p in ordered if 1.0 - p <= qhat] if self.weighted else [label for label, p in ordered if p >= self.tau]
+        if test_weight is not None:
+            raise ValueError("test weight requires a weighted gate")
         # A label with no (or too few) calibration records has an
         # infinite qhat: it can never be ruled out, so it always enters
         # the set and forces an abstention. That is the honest answer
@@ -217,7 +236,9 @@ class Gate:
         mode, probs, _ = normalize_record(record, require_label=False)
         if mode != self.mode:
             raise ValueError(f"gate was calibrated in {self.mode!r} mode, record is {mode!r} mode")
-        pset = self.prediction_set(probs)
+        test_weight = record.get("weight") if self.weighted else None
+        qhat = self.threshold(test_weight)
+        pset = self.prediction_set(probs, test_weight)
         top_label, top_prob = max(probs.items(), key=lambda kv: kv[1])
         if self.mode == "score":
             emit = pset == ["correct"]
@@ -225,7 +246,10 @@ class Gate:
         else:
             emit = len(pset) == 1
             emitted = pset[0] if emit else None
-        if emit:
+        if self.weighted and math.isinf(qhat):
+            emit, emitted = False, None
+            reason = "test weight leaves no finite conformal threshold"
+        elif emit:
             reason = f"prediction set is a singleton at alpha={self.alpha}"
         elif not pset:
             reason = "prediction set is empty: no label clears the conformal threshold"
@@ -239,10 +263,12 @@ class Gate:
             "prediction_set": pset,
             "top_label": top_label,
             "top_prob": round(top_prob, 6),
-            "tau": None if math.isinf(self.qhat) else round(self.tau, 6),
+            "tau": None if math.isinf(qhat) else round(1.0 - qhat, 6),
             "alpha": self.alpha,
             "reason": reason,
         }
+        if self.weighted:
+            result["weighted"] = True
         if self.class_conditional:
             result["class_conditional"] = True
             result["per_label_tau"] = self.per_label_tau()
@@ -347,7 +373,7 @@ class Gate:
         # thresholds are load-bearing, so an older reader must refuse
         # rather than silently apply the pooled tau). Marginal gates
         # stay /1; this reader accepts both.
-        return {
+        result = {
             "format": "conformal-gate/2" if self.class_conditional else "conformal-gate/1",
             "alpha": self.alpha,
             "n_calibration": self.n_calibration,
@@ -366,12 +392,27 @@ class Gate:
             },
             "per_label_n": dict(sorted(self.per_label_n.items())),
         }
+        if self.weighted:
+            result.update(format="conformal-gate/3", qhat=None, tau=None,
+                          weighted_scores=self.weighted_scores,
+                          calibration_weights=self.calibration_weights)
+        return result
 
     @classmethod
     def from_dict(cls, data):
-        if data.get("format") not in ("conformal-gate/1", "conformal-gate/2"):
+        if data.get("format") not in ("conformal-gate/1", "conformal-gate/2", "conformal-gate/3"):
             raise ValueError(f"unknown gate format: {data.get('format')!r}")
+        weighted = data["format"] == "conformal-gate/3"
+        scores = data.get("weighted_scores") if weighted else None
+        weights = data.get("calibration_weights") if weighted else None
+        if weighted:
+            if data.get("class_conditional") or not isinstance(scores, list) or not isinstance(weights, list):
+                raise ValueError("invalid weighted gate format")
+            if len(scores) != data["n_calibration"]:
+                raise ValueError("weighted gate calibration count mismatch")
+            weighted_conformal_quantile(scores, weights, data["alpha"], 1)
         return cls(
+            weighted_scores=scores, calibration_weights=weights,
             alpha=data["alpha"],
             n_calibration=data["n_calibration"],
             qhat=math.inf if data["qhat"] is None else data["qhat"],
@@ -400,7 +441,7 @@ class Gate:
             return cls.from_dict(json.load(fh))
 
 
-def calibrate(records, alpha=0.1, class_conditional=False):
+def calibrate(records, alpha=0.1, class_conditional=False, *, weighted=False):
     """Build a Gate from labelled calibration records.
 
     With ``class_conditional=True`` (probs mode only) each label gets
@@ -431,10 +472,20 @@ def calibrate(records, alpha=0.1, class_conditional=False):
             "class_conditional calibration needs probs-mode records "
             "({'probs': {...}, 'label': ...}); score mode has no per-label split"
         )
+    weights = None
+    if weighted:
+        if class_conditional:
+            raise ValueError("weighted calibration is marginal only")
+        if any("weight" not in record for record in records):
+            raise ValueError("weighted calibration requires a weight on every record")
+        weights = [record["weight"] for record in records]
+        weighted_conformal_quantile(nonconformity, weights, alpha, 1)
     qhat = conformal_quantile(nonconformity, alpha)
     warnings = []
     min_n_for_alpha = math.ceil(1.0 / alpha) - 1
-    if math.isinf(qhat):
+    if weighted:
+        warnings.append("weighted threshold depends on the test-point likelihood ratio")
+    elif math.isinf(qhat):
         warnings.append(
             f"n={len(records)} is too small for alpha={alpha} (need at least "
             f"{min_n_for_alpha} for a finite threshold): gate will always abstain"
@@ -477,9 +528,14 @@ def calibrate(records, alpha=0.1, class_conditional=False):
         class_conditional=class_conditional,
         per_label_qhat=per_label_qhat,
         per_label_n=per_label_n,
+        weighted_scores=nonconformity if weighted else None,
+        calibration_weights=weights,
     )
     # In-sample stats, labelled as such wherever they are shown.
-    gate.calibration_stats = gate.evaluate(records)
+    # Calibration may contain zero weights, which are invalid test ratios.
+    # Do not report misleading in-sample weighted evaluation.
+    if not weighted:
+        gate.calibration_stats = gate.evaluate(records)
     return gate
 
 
@@ -609,6 +665,8 @@ def _load_csv_records(fh):
                 if label not in probs:
                     raise ValueError(f"line {line}: label {label!r} has no 'p_{label}' column")
                 record["label"] = label
+        if row.get("weight"):
+            record["weight"] = _csv_number(row["weight"], "weight", line)
         records.append(record)
     return records
 

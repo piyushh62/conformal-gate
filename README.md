@@ -7,7 +7,7 @@ calibration records and future records are exchangeable (same
 distribution, no shift), then marginally `P(true label in prediction
 set) >= 1 - alpha`, so `P(emit a wrong answer) <= alpha` over *all*
 inputs. It is not a bound on the error rate among emitted answers only,
-and distribution shift voids it. This tool ships a shift-warning check
+and distribution shift voids this unweighted guarantee. This tool ships a shift-warning check
 for exactly that reason, instead of hiding it in fine print.
 
 An emit/abstain gate for LLM answers and LLM-as-judge verdicts, built on
@@ -16,6 +16,30 @@ split conformal prediction. You bring a labelled calibration set
 threshold from the data at your chosen `alpha`, instead of you picking
 "0.8 feels safe". Below the bar, it abstains — route those to a human,
 a bigger model, or a retry.
+
+## Optional weighted calibration under covariate shift
+
+Weighted calibration is marginal only and requires known target/source
+covariate density ratios, target support covered by source, and unchanged
+conditional label distribution (Y given X). Under these assumptions,
+weighted split conformal gives marginal target-distribution coverage of
+at least 1 - alpha, not a bound conditional on emission. Estimated
+weights do not automatically inherit that finite-sample guarantee.
+Arbitrary drift is not corrected by weighting.
+
+Opt in with `calibrate --weighted`. Supply a finite nonnegative
+`weight` in every calibration record (JSON/JSONL or CSV), with positive
+total mass. Supply a finite strictly positive test weight on the same
+scale in each decision or evaluation record, or via `decide --weight`
+for a single record. The test weight contributes mass at infinity;
+the gate abstains if no finite threshold reaches the target. The
+weighted gate uses format `conformal-gate/3`; existing /1 and /2 gates
+remain readable. No fixed tau or in-sample weighted metrics are reported.
+
+```bash
+conformal-gate calibrate weighted.jsonl --weighted --alpha 0.1 --out gate.json
+conformal-gate decide --gate gate.json --score 0.9 --weight 2
+```
 
 ## Demo (simulated judge, labelled)
 
